@@ -273,6 +273,8 @@
       <div class="actions left" id="timeoutRow"><button id="btnTimeout">Call timeout</button><span class="note" id="timeoutNote"></span></div>
       <table id="subTable"></table>
       <label class="auto"><input type="checkbox" id="autoSubs"> Auto substitutions (the CPU coach manages your bench)</label>
+      <label class="auto"><span style="white-space:nowrap">Late game fouling</span> <select id="lateFoul" style="width:220px;flex:0 0 auto"><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
+      <p class="note">Last 24 seconds of the 4th or overtime, down 1 to 3, other team has the ball. Auto: your team-mates sprint at the ball handler and wrap him up to stop the clock. Manual: nobody fouls unless you hold <kbd>G</kbd> (your player locks on to the ball handler). Hold <kbd>G</kbd> any time on defense for an intentional foul.</p>
       <p class="note" id="subNote">Pick a bench player next to anyone on the floor. The change happens at the next dead ball.</p>
       <h2>Player stats</h2>
       <table id="statTable"></table>
@@ -1278,10 +1280,10 @@ export class Game {
   // ------------------------------------------------------------------ primitives
 
   /** Non-shooting foul by the defense: bonus -> 2 FTs, otherwise side-out (14s rule in the frontcourt). */
-  defensiveFoul(fouler, drawnBy, frontcourt = true) {
+  defensiveFoul(fouler, drawnBy, frontcourt = true, { intentional = false } = {}) {
     const s = this.state;
     const offSide = s.possession, defSide = other(offSide);
-    const { penalty } = this.commitFoul(defSide, fouler, offSide, drawnBy, 'personal', { protect: [drawnBy] });
+    const { penalty } = this.commitFoul(defSide, fouler, offSide, drawnBy, 'personal', { protect: [drawnBy], intentional });
     if (penalty) return this.freeThrows(offSide, drawnBy, 2);
     if (frontcourt) {
       s.shotClock = R.shotClockAfter('foul_frontcourt', s.shotClock, this.rules);
@@ -1497,7 +1499,7 @@ export class Game {
     }
     const penalty = (kind === 'personal' || kind === 'loose_ball')
       && R.isPenaltyFoul(t.teamFouls, t.foulsLast2, s.clock, s.period, this.rules);
-    this.emit({ type: 'foul', team: foulSide, player: fouler, kind, drawn: drawnBy, teamFouls: t.teamFouls, penalty, personal: t.pf[fouler] });
+    this.emit({ type: 'foul', team: foulSide, player: fouler, kind, drawn: drawnBy, teamFouls: t.teamFouls, penalty, personal: t.pf[fouler], ...(opts.intentional ? { intentional: true } : {}) });
     const fouledOut = R.isFouledOut(t.pf[fouler], this.rules);
     if (fouledOut) this.emit({ type: 'foul_out', team: foulSide, player: fouler });
     if (!opts.noSubWindow) this.subWindow('foul', { protect: opts.protect ?? [] });
@@ -2112,7 +2114,7 @@ export function describe(ev, byId, teams = { home: 'HOME', away: 'AWAY' }) {
     case 'rebound': return ev.player ? `${n(ev.player)} ${ev.off ? 'offensive' : 'defensive'} rebound` : `${T(ev.team)} team rebound`;
     case 'turnover': return `${ev.player ? n(ev.player) : T(ev.team)} turnover: ${TOV_NAME[ev.kind] ?? ev.kind}${ev.steal ? ` (stolen by ${n(ev.steal)})` : ''}`;
     case 'foul': {
-      const kind = { shooting: 'shooting foul', personal: 'personal foul', offensive: 'offensive foul', loose_ball: 'loose ball foul' }[ev.kind];
+      const kind = ev.intentional ? 'take foul' : { shooting: 'shooting foul', personal: 'personal foul', offensive: 'offensive foul', loose_ball: 'loose ball foul' }[ev.kind];
       return `${n(ev.player)} ${kind} (P${ev.personal}${ev.kind !== 'offensive' ? `, T${ev.teamFouls}` : ''})${ev.penalty ? ' - penalty' : ''}`;
     }
     case 'foul_out': return `${n(ev.player)} has fouled out`;
@@ -2154,7 +2156,7 @@ export const CONTEST_TIERS = [
 ];
 export const PERFECT_MAKE = 0.9;   // a perfectly timed release goes in 90% of the time
 
-export const NO_INPUT = Object.freeze({ mx: 0, my: 0, sprint: false, shoot: false, pass: false, swap: false, steal: false, timeout: false, pick: false, spin: false });
+export const NO_INPUT = Object.freeze({ mx: 0, my: 0, sprint: false, shoot: false, pass: false, swap: false, steal: false, timeout: false, pick: false, spin: false, foul: false });
 
 // Formations, normalized to a team attacking the right hoop.
 const TIP = [[33, 25], [41, 12], [41, 38], [38, 31], [45.2, 25]];
@@ -2230,6 +2232,16 @@ export function meterZone(m, rel, ft = false) {
 /** A remote player's meter waits this long past the top for their release before the host lets it go. */
 const NET_GRACE = 1.5;
 
+/**
+ * Late-game fouling (v33). In the last `clock` seconds of the 4th quarter or overtime, a team on
+ * defense that trails by 1..maxDown stops the clock with a quick wrap-up foul. 'auto' (default):
+ * the CPU sends a team-mate at the ball (react = a beat to see the chase); 'manual': only the
+ * person's own player fouls, by holding G. CPU teams always foul. lock = extra speed while chasing,
+ * reach = how close the chaser must get (user and late state reach further: faster lock-on),
+ * wrap = length of the wrap-up before the whistle (the clock is stopped at the contact).
+ */
+export const LATE_FOUL = { clock: 24, maxDown: 3, react: 0.35, lock: 1.14, reach: 3.4, reachUser: 3.9, reachAny: 3.0, wrap: 0.62 };
+
 export class LiveGame {
   /**
    * @param data  buildIndex(...) result
@@ -2283,6 +2295,9 @@ export class LiveGame {
     this.ftMeter = null;       // user's free throw meter { t, dur, sweet, green, active }
     this.double = null;        // user's double team { e, t }
     this.rebCtx = null;        // { hoop, side, land } while a shot is in the air
+    // late-game fouling setting per side ('auto' | 'manual'; CPU sides always foul), the wrap-up in progress
+    this.lateFoul = { home: opts.lateFoul?.home === 'manual' ? 'manual' : 'auto', away: opts.lateFoul?.away === 'manual' ? 'manual' : 'auto' };
+    this.wrap = null; this.lateT = 0; this.lateHolder = null; this.chaser = null;
 
     this.game.startPeriod();
     this.ents = { home: [], away: [] };
@@ -2488,6 +2503,7 @@ export class LiveGame {
     let v = 12 + (P.attrs.speed - 60) * 0.09;
     v *= 0.82 + 0.18 * this.energy(e);
     if (sprint) v *= 1.35;
+    if (e.lockOn) v *= LATE_FOUL.lock;
     if (this.ball.holder === e) v *= 0.93 + (P.attrs.ball_handle - 60) * 0.001;
     if (this.humans.length && !this.isHuman(e.side) && this.state.possession !== e.side) v *= this.diff.aiDefSpeed;
     return v;
@@ -2544,6 +2560,7 @@ export class LiveGame {
       case 'break': this.updateBreak(dt); break;
       case 'check': this.updateCheck(dt); break;
       case 'clear': this.updateClear(dt); break;
+      case 'wrap': this.updateWrap(dt); break;
       default: for (const e of this.all) this.hold(e);
     }
     for (const k of this.ctls) this.uc[k].shootHeld = !!I[k].shoot;
@@ -2700,12 +2717,31 @@ export class LiveGame {
       return this.engine(() => g.turnover(offSide, holder.id, this.street ? 'out_of_bounds' : 'backcourt'));
     }
 
+    // Late-game fouling: the trailing defense chases the ball (see LATE_FOUL).
+    const defSide = other(offSide), target = holder ?? b.flight?.to ?? null;
+    const lf = target ? this.lateFoulMode(defSide) : null;
+    if (!lf || !holder || holder !== this.lateHolder) this.lateT = 0; else this.lateT += dt;
+    this.lateHolder = holder;
+    this.chaser = lf === 'auto' ? this.pickChaser(defSide, target) : null;
+    let wrapBy = null;
+
     // Intents for everyone.
     this.helper = AI.pickHelper(this, holder);
     let act = null;
     for (const e of this.all) {
       const lobTo = b.flight?.lob && b.flight.to === e;
       const ck = lobTo ? null : this.ctlOf(e);
+      // G held on defense: run at the ball and wrap him up (locks on faster in the late-game state)
+      if (ck && e.side !== offSide && I[ck].foul && target) {
+        this.chase(e, target, !!lf);
+        if (holder && !wrapBy && distE(e, holder) < (lf ? LATE_FOUL.reachUser : LATE_FOUL.reachAny) && this.canWrap(holder)) wrapBy = e;
+        continue;
+      }
+      if (e === this.chaser) {
+        this.chase(e, target, true);
+        if (holder && !wrapBy && this.lateT >= LATE_FOUL.react && distE(e, holder) < LATE_FOUL.reach && this.canWrap(holder)) wrapBy = e;
+        continue;
+      }
       // 2v2: a person off the ball on offense moves his man only while holding a direction (else the CPU runs his cuts)
       if (ck && (e === holder || e.side !== offSide || !this.uc[ck].roles || hasDir(I[ck]))) { this.userMove(e, I[ck]); continue; }
       if (e.side === offSide) {
@@ -2735,6 +2771,8 @@ export class LiveGame {
         }
       }
     }
+
+    if (wrapBy) return this.startWrap(wrapBy, holder, !!lf);
 
     if (this.mustClear && b.holder && b.holder.side === offSide && this.isCleared(b.holder)) {
       this.mustClear = false;
@@ -3067,6 +3105,72 @@ export class LiveGame {
     }
     d.stun = 0.45; // lunged and missed
     return false;
+  }
+
+  // ------------------------------------------------------------------ late-game fouling
+
+  /** 'auto' | 'manual' when side `defSide` should be fouling now (late, trailing by a little), else null. */
+  lateFoulMode(defSide) {
+    if (this.street) return null;
+    const s = this.state, R0 = this.game.rules;
+    if (s.period < R0.periods || s.clock > LATE_FOUL.clock || s.clock <= 0.3) return null;
+    const down = s.score[other(defSide)] - s.score[defSide];
+    if (down < 1 || down > LATE_FOUL.maxDown) return null;
+    return this.isHuman(defSide) ? this.lateFoul[defSide] : 'auto';
+  }
+
+  /** The CPU defender who goes for the foul: the nearest one nobody controls (sticks with him unless another is clearly closer). */
+  pickChaser(side, t) {
+    const pool = this.ents[side].filter((e) => !this.isCtrl(e) && !e.oob);
+    if (!pool.length) return null;
+    let best = pool[0], bd = Infinity;
+    for (const e of pool) { const d = distE(e, t); if (d < bd) { bd = d; best = e; } }
+    const cur = this.chaser;
+    if (cur && cur !== best && pool.includes(cur) && distE(cur, t) < bd + 4) return cur;
+    return best;
+  }
+
+  /** Sprint at the ball (aiming a little ahead of him). lock: late-game lock-on speed. */
+  chase(e, t, lock) {
+    e.lockOn = lock;
+    this.steer(e, t.x + t.vx * 0.28, t.y + t.vy * 0.28, true, 1);
+    e.lockOn = false;
+    e.handsUp = false;
+    e.chaseT = this.time;
+  }
+
+  /** A wrap-up foul is only on the floor: not once the shot is on its way up. */
+  canWrap(h) {
+    if (h.oob) return false;
+    if (this.windup && this.windup.e === h && this.windup.t > 0.18) return false;
+    if (this.meter && this.ball.holder === h && this.meter.t > 0.15) return false;
+    return true;
+  }
+
+  /** Contact: the game clock stops here; the wrap-up plays out, then the whistle (defensiveFoul). */
+  startWrap(f, h, late) {
+    if (this.meter && this.isCtrl(h)) this.needRelease = true;
+    this.windup = null; this.meter = null; this.passTarget = null; this.double = null;
+    this.wrap = { f, h, t: 0, dur: LATE_FOUL.wrap, front: this.isFront(h.side, h.x), late };
+    this.phase = 'wrap';
+    this.chaser = null; this.lateT = 0;
+    f.wrapAt = this.time; h.wrapAt = this.time;
+    this.stats.takeFouls = (this.stats.takeFouls ?? 0) + 1;
+  }
+
+  updateWrap(dt) {
+    const w = this.wrap, { f, h } = w;
+    w.t += dt;
+    // the handler is held up; the fouler stays wrapped round him; everybody else pulls up at the whistle
+    this.hold(h);
+    const ux = f.x - h.x, uy = f.y - h.y, n = Math.hypot(ux, uy) || 1;
+    this.steer(f, h.x + ux / n * 2.3, h.y + uy / n * 2.3, false, 1);
+    if (w.t > 0.25) for (const e of this.all) if (e !== f && e !== h) this.hold(e);
+    if (w.t >= w.dur) {
+      this.wrap = null;
+      const g = this.game;
+      this.engine(() => g.defensiveFoul(f.id, h.id, w.front, { intentional: true }));
+    }
   }
 
   /** User call: the nearest big comes up to screen the ball handler's defender, then rolls to the rim. */
@@ -3528,7 +3632,8 @@ export class LiveGame {
       switch (ev.type) {
         case 'shot': if (ctx) q.push({ k: 'shot', ev, ...ctx, dur: ctx.oop ? 0.3 : 0.45 + ctx.zone.dist * 0.022 }); break;
         case 'foul': {
-          const tag = ev.kind === 'shooting' ? ' (shooting)' : ev.kind === 'offensive' ? ' (offensive)' : ev.penalty ? ' (bonus)' : '';
+          const tag = ev.intentional ? (ev.penalty ? ' (bonus: 2 free throws)' : ' (no bonus: side out)')
+            : ev.kind === 'shooting' ? ' (shooting)' : ev.kind === 'offensive' ? ' (offensive)' : ev.penalty ? ' (bonus)' : '';
           q.push({ k: 'wait', dur: 1.1, banner: `Foul on ${this.name(ev.player)}${tag}` });
           break;
         }
@@ -4233,14 +4338,14 @@ export const pct = (m, a) => (a ? m / a : 0);
 </script>
 <script type="text/plain" data-mod="ui/input.js">// Keyboard input -> the engine's input intent object.
 //   move: WASD / arrows   sprint: Shift   shoot / hands up: Space (hold, release to shoot)
-//   pass: E   switch defender: Q   steal: F   dribble move: C   spin: V   pause: P or Esc
+//   pass: E   switch defender: Q   steal: F   intentional foul: G (hold)   dribble move: C   spin: V   pause: P or Esc
 
 const MOVE = {
   KeyW: [0, -1], ArrowUp: [0, -1], KeyS: [0, 1], ArrowDown: [0, 1],
   KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0],
 };
 const EDGE = { KeyE: 'pass', KeyQ: 'swap', KeyF: 'steal', KeyT: 'timeout', KeyR: 'pick', KeyC: 'move', KeyV: 'spin' };
-const BLOCK = new Set([...Object.keys(MOVE), ...Object.keys(EDGE), 'Space', 'ShiftLeft', 'ShiftRight']);
+const BLOCK = new Set([...Object.keys(MOVE), ...Object.keys(EDGE), 'Space', 'ShiftLeft', 'ShiftRight', 'KeyG']);
 
 export class Keyboard {
   constructor(target = window) {
@@ -4274,7 +4379,7 @@ export class Keyboard {
     return {
       mx: Math.sign(mx) || 0, my: Math.sign(my) || 0,
       sprint: this.down.has('ShiftLeft') || this.down.has('ShiftRight'),
-      shoot: this.down.has('Space'),
+      shoot: this.down.has('Space'), foul: this.down.has('KeyG'),
       pass: this.edges.pass, swap: this.edges.swap, steal: this.edges.steal, timeout: this.edges.timeout, pick: this.edges.pick, move: this.edges.move, spin: this.edges.spin,
     };
   }
@@ -6816,6 +6921,49 @@ def('misdirection', 0.5, false, [       // shoulders sell one way, he goes the o
   [0.6, { lean: 36, aF: [50, 24], aB: [-40, 44], lF: [56, 56], lB: [-36, 24], dx: 1, ball: 'F' }],
   [1, { lean: 26, aF: [46, 30], aB: [-30, 40], lF: [36, 36], lB: [-24, 28], ball: 'F' }],
 ], { bp: [[0, 'F'], [0.12, 'fl', 5], [0.3, 'F'], [0.5, 'fl', 6], [0.7, 'F'], [1, 'F']] });
+// ------------------------------------------------------------------ late-game fouling (v33)
+// The chase: a flat-out sprint with both arms already reaching for the ball.
+def('foul_chase', 0.44, true, cycle({ stride: 56, knee: 82, lean: 30, bounce: 2.2, armF: [82, 22], armB: [68, 34] }));
+// The wrap-up: last lunge step, both arms go round the ball handler's waist and lock, hips sit down to hold him.
+def('foul_wrap', 0.74, false, [
+  [0, { lean: 36, head: -4, aF: [100, 6], aB: [90, 14], lF: [58, 34], lB: [-34, 26], lift: 1.5 }],
+  [0.2, { lean: 30, head: -2, aF: [86, 26], aB: [78, 34], lF: [52, 44], lB: [-34, 30], dx: 2 }],
+  [0.36, { lean: 26, head: 4, aF: [76, 42], aB: [68, 52], lF: [40, 52], lB: [-28, 40], dx: 3 }],
+  [0.7, { lean: 22, head: 6, aF: [72, 46], aB: [64, 56], lF: [36, 56], lB: [-26, 44], dx: 3 }],
+  [1, { lean: 18, head: 4, aF: [74, 42], aB: [66, 52], lF: [32, 50], lB: [-24, 40], dx: 2.5 }],
+]);
+// Getting wrapped: the jolt of contact, then he hunches over the ball and rides it out.
+def('wrapped', 0.74, false, [
+  [0, { lean: 18, aF: [38, 72], aB: [48, 62], lF: [30, 34], lB: [-18, 30] }],
+  [0.18, { lean: -10, head: -14, aF: [30, 96], aB: [38, 88], lF: [26, 18], lB: [-12, 34], dx: -1.5, lift: 1 }],
+  [0.4, { lean: 28, head: 16, aF: [24, 84], aB: [32, 78], lF: [34, 46], lB: [-20, 42], dx: -1 }],
+  [0.75, { lean: 32, head: 18, aF: [22, 86], aB: [30, 80], lF: [36, 50], lB: [-20, 44], dx: -1 }],
+  [1, { lean: 26, head: 12, aF: [26, 82], aB: [34, 76], lF: [32, 44], lB: [-18, 40], dx: -0.5 }],
+], { ball: '2' });
+// After the whistle: the fouler lets go and puts his hand up (my foul), a glance at the ref.
+def('foul_hand_up', 1.4, false, [
+  [0, { lean: 18, aF: [74, 42], aB: [66, 52], lF: [32, 50], lB: [-24, 40] }],
+  [0.15, { lean: 4, head: -6, aF: [150, 30], aB: [40, 60], lF: [18, 22], lB: [-12, 22] }],
+  [0.3, { lean: -2, head: -8, aF: [174, 6], aB: [-8, 20], lF: [10, 10], lB: [-8, 10] }],
+  [0.8, { lean: -2, head: -10, aF: [176, 4], aB: [-6, 18], lF: [10, 12], lB: [-8, 12] }],
+  [1, { lean: 4, head: 4, aF: [60, 40], aB: [-10, 16] }],
+]);
+// The fouled man shakes it off: shoulders up, ball held out in front, a look over at the official.
+def('wrapped_release', 1.2, false, [
+  [0, { lean: 26, head: 12, aF: [26, 82], aB: [34, 76], lF: [32, 44], lB: [-18, 40] }],
+  [0.25, { lean: -4, head: -10, aF: [58, 92], aB: [64, 86], lF: [12, 12], lB: [-10, 12], lift: 1.5 }],
+  [0.55, { lean: -2, head: -6, aF: [70, 60], aB: [74, 56], lF: [12, 12], lB: [-10, 12] }],
+  [1, { lean: 6, aF: [44, 80], aB: [50, 74], lF: [14, 16], lB: [-10, 16] }],
+], { ball: '2' });
+// Holding / take-foul call: one hand grabs the other wrist out in front, then the fist goes up.
+def('ref_hold_signal', 1.3, false, [
+  [0, { aF: [62, 140], aB: [-10, 16] }],
+  [0.25, { lean: 2, aF: [80, 34], aB: [72, 46] }],
+  [0.6, { lean: 2, aF: [82, 30], aB: [74, 42] }],
+  [0.75, { lean: -2, aF: [176, 0], aB: [-10, 16] }],
+  [1, { lean: -2, aF: [178, 0], aB: [-10, 16] }],
+]);
+
 export const BATCH7 = ['rip_low', 'head_fake', 'dribble_shield', 'catch_bullet', 'catch_low', 'd_body_up', 'bump_stumble', 'swim_by',
   'box_out_hip', 'd_post_bar', 'screen_squeeze', 'land_hop', 'chop_stop', 'v_cut', 'catch_tiptoe', 'oob_save', 'tip_out', 'pass_wrap',
   'pass_under', 'crossover_quick', 'tween_escape', 'btb_launch', 'hesi_lateral', 'spin_back_cross', 'misdirection'];
@@ -6886,6 +7034,7 @@ export const ANIM_GROUPS = {
   'Ball security (v30)': ['rip_low', 'head_fake', 'dribble_shield', 'catch_bullet', 'catch_low', 'catch_tiptoe'],
   'Contact (v30)': ['d_body_up', 'bump_stumble', 'swim_by', 'box_out_hip', 'd_post_bar', 'screen_squeeze', 'land_hop'],
   'Footwork, boards, passes (v30)': ['chop_stop', 'v_cut', 'oob_save', 'tip_out', 'pass_wrap', 'pass_under'],
+  'Late-game fouling (v33)': ['foul_chase', 'foul_wrap', 'wrapped', 'foul_hand_up', 'wrapped_release', 'ref_hold_signal'],
   'Dribble styles (v30)': ['crossover_quick', 'tween_escape', 'btb_launch', 'hesi_lateral', 'spin_back_cross', 'misdirection'],
   'Bench/Refs': ['sit', 'stand_cheer', 'ref_run', 'ref_whistle', 'ref_foul_signal', 'ref_count', 'ref_out_of_bounds'],
 };
@@ -7079,7 +7228,7 @@ const other = (s) => (s === 'home' ? 'away' : 'home');
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const lerp = (a, b, u) => a + (b - a) * u;
 const ease = (u) => { u = clamp(u, 0, 1); return u * u * (3 - 2 * u); };
-const NOMINAL = { walk: 4.5, jog: 9.5, sprint: 15, backpedal: 7, side_shuffle: 6, d_slide: 7, d_closeout: 9, dribble_jog: 9, dribble_sprint: 14, ref_run: 10, post_up: 3, protect_ball: 4, roll_call: 12, jog_big: 9, sprint_guard: 16, dribble_low: 10, dribble_big: 8, post_backdown: 3, dribble_shield: 8 };
+const NOMINAL = { walk: 4.5, jog: 9.5, sprint: 15, backpedal: 7, side_shuffle: 6, d_slide: 7, d_closeout: 9, dribble_jog: 9, dribble_sprint: 14, ref_run: 10, post_up: 3, protect_ball: 4, roll_call: 12, jog_big: 9, sprint_guard: 16, dribble_low: 10, dribble_big: 8, post_backdown: 3, dribble_shield: 8, foul_chase: 15 };
 const TWO_HAND = new Set(['dunk_two_hand', 'alley_oop_catch', 'reverse', 'dunk_standing_two', 'dunk_power', 'dunk_spin', 'putback_dunk', 'dunk_double_clutch', 'dunk_behind_head']);
 const idNum = (id) => { let h = 0; for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0; return h; };
 const pick = (u, arr) => arr[Math.min(arr.length - 1, Math.floor(u * arr.length))];
@@ -7292,6 +7441,14 @@ export class Actors {
 
   onPhase(p, prev) {
     const L = this.L;
+    if (p === 'wrap' && L.wrap) {
+      // late-game take foul: the chaser wraps the ball handler up (the whistle comes with the foul step)
+      const { f, h } = L.wrap, af = this.byEnt.get(f), ah = this.byEnt.get(h);
+      if (af) { af.left = h.x < f.x; this.play(af, 'foul_wrap', { lock: true }); }
+      if (ah) { this.play(ah, 'wrapped', { lock: true }); }
+      this.cue('contact'); this.cue('squeak');
+      this.excite = Math.max(this.excite, 0.45);
+    }
     if (p === 'tip') {
       for (const a of this.byEnt.values()) if (a.e.role === 4) this.play(a, 'tip', { from: 0, rate: 0.45 });
     } else if (p === 'break' || p === 'final') {
@@ -7486,6 +7643,7 @@ export class Actors {
     const L = this.L;
     const f = L.entOf(ev.player), v = ev.drawn ? L.entOf(ev.drawn) : null;
     const af = f && this.byEnt.get(f), av = v && this.byEnt.get(v);
+    if (ev.intentional) return this.onTakeFoul(ev, f, v, af, av);
     if (af) { if (v) af.left = v.x < f.x; this.play(af, 'foul_shove', { then: ev.personal >= 4 ? 'dejected' : null, lock: true }); }
     if (av) {
       if (f) av.left = f.x < v.x;
@@ -7501,6 +7659,24 @@ export class Actors {
     this.cue('whistle'); this.cue('contact');
     const P = L.p(ev.player);
     this.foulCard = { text: `FOUL  #${P.number} ${P.name.split(' ').slice(-1)[0]}`, sub: `PF ${ev.personal}  TEAM FOULS ${ev.teamFouls}${ev.penalty ? '  BONUS' : ''}`, side: ev.team, t: 0, dur: 2.6 };
+  }
+
+  /** Late-game take foul: hand up from the fouler, the fouled man shakes it off, the ref signals the hold. */
+  onTakeFoul(ev, f, v, af, av) {
+    const L = this.L;
+    if (af) { if (v) af.left = v.x < f.x; this.play(af, 'foul_hand_up', { lock: true }); }
+    if (av) { if (f) av.left = f.x < v.x; this.play(av, 'wrapped_release', { lock: true }); }
+    // a team-mate of the fouler claps it up: good foul
+    const mates = f ? L.ents[f.side].filter((m) => m !== f) : [];
+    const m = mates[Math.floor(hash(L.game.events.length, 61) * mates.length)];
+    if (m) { const am = this.byEnt.get(m); if (am && !am.one?.lock) this.play(am, 'clap', { dur: 1.0, cancel: true }); }
+    let r = this.refs[0], bd = 1e9;
+    for (const x of this.refs) { const d = f ? Math.hypot(x.x - f.x, x.y - f.y) : 0; if (d < bd) { bd = d; r = x; } }
+    if (f) r.left = f.x < r.x;
+    this.play(r, 'ref_whistle', { then: 'ref_hold_signal', rate: 1.4 });
+    this.cue('whistle');
+    const P = L.p(ev.player);
+    this.foulCard = { text: `TAKE FOUL  #${P.number} ${P.name.split(' ').slice(-1)[0]}`, sub: `PF ${ev.personal}  TEAM FOULS ${ev.teamFouls}  ${ev.penalty ? 'BONUS: 2 FREE THROWS' : 'NO BONUS: SIDE OUT'}`, side: ev.team, t: 0, dur: 3.0 };
   }
 
   onDeadTurnover(ev) {
@@ -7770,7 +7946,11 @@ export class Actors {
     const lateral = Math.abs(a.vvy) > Math.abs(a.vvx) * 1.4;
     const backward = Math.abs(a.vvx) > 2.5 && (a.vvx < 0) !== a.left;
     const S = this.style(e);
-    if (isHolder) {
+    const chasing = live && !off && L.time - (e.chaseT ?? -9) < 0.05;
+    if (chasing && !a.chasing) this.cue('squeak');
+    a.chasing = chasing;
+    if (chasing && spd > 5) name = 'foul_chase';
+    else if (isHolder) {
       if (L.phase === 'inbound' || (L.phase === 'anim' && spd < 1.5)) name = 'idle_ball';
       else if (e.pivot) name = 'triple_threat';
       else if (a.post > 0.3) { name = spd < 0.5 && a.catchT < 1.2 ? 'post_hold' : S.post; a.left = hoop.x >= x; }
@@ -7967,6 +8147,19 @@ export class Hud {
     text(c, showSc ? String(sc) : '--', cx + 88, y + 5, { scale: 2, align: 'center', color: sc <= 5 ? '#ff4a3a' : '#f3a33a' });
   }
 
+  /** Late-game fouling tag above the score bug while the user's team is in the fouling state on defense. */
+  lateTag(c) {
+    const L = this.L;
+    if (!L.user || L.street || !['live', 'inbound', 'wrap'].includes(L.phase) || L.state.possession === L.user) return;
+    const mode = L.lateFoulMode(L.user);
+    if (!mode) return;
+    const t = mode === 'manual' ? 'LATE GAME FOULING: HOLD G TO FOUL' : 'LATE GAME FOULING: AUTO';
+    const w = textWidth(t, 'tiny') + 14, x = (SW - w) >> 1, y = SH - 39;
+    const on = Math.floor(L.time * 3) % 2 === 0;
+    panel(c, x, y, w, 10, '#2a0e0e', on ? '#ff5a4a' : '#7a2a24');
+    text(c, t, SW / 2, y + 2, { font: 'tiny', align: 'center', color: on ? '#fff' : '#ffd0c8' });
+  }
+
   banner(c) {
     const b = this.L.banner;
     if (!b) return;
@@ -8109,10 +8302,10 @@ export class Hud {
     const off = L.state.possession === L.user;
     const secs = [
       ['OFFENSE', off, [['WASD', 'MOVE'], ['SHIFT', 'SPRINT (+C: BLOW-BY)'], ['SPACE', 'HOLD, LET GO TO SHOOT'], ['SPACE', 'QUICK TAP: PUMP FAKE'], ['E', 'PASS'], ['C', 'DRIBBLE MOVE'], ['V', 'SPIN MOVE'], ['Q', 'ALLEY-OOP LOB'], ['R', 'CALL PICK AND ROLL'], ['T', 'TIMEOUT']]],
-      ['DEFENSE', !off, [['WASD', 'MOVE'], ['SHIFT', 'SPRINT'], ['SPACE', 'HANDS UP, REBOUND'], ['F', 'STEAL'], ['Q', 'SWITCH PLAYER'], ['R', 'DOUBLE TEAM']]],
+      ['DEFENSE', !off, [['WASD', 'MOVE'], ['SHIFT', 'SPRINT'], ['SPACE', 'HANDS UP, REBOUND'], ['F', 'STEAL'], ['G', 'HOLD: INTENTIONAL FOUL'], ['Q', 'SWITCH PLAYER'], ['R', 'DOUBLE TEAM']]],
       L.street ? ['GAME', true, [['P', 'PAUSE'], ['M', 'FULLSCREEN'], ['H', 'HIDE THIS']]] : ['COACH', true, [['P', 'PAUSE: SUBS, TIMEOUT'], ['M', 'FULLSCREEN'], ['H', 'HIDE THIS']]],
     ];
-    if (L.street) secs[0][2] = secs[0][2].filter(([k]) => k !== 'T');     // StreetBall: no timeouts
+    if (L.street) { secs[0][2] = secs[0][2].filter(([k]) => k !== 'T'); secs[1][2] = secs[1][2].filter(([k]) => k !== 'G'); }     // StreetBall: no timeouts or fouls
     const w = 122, x = SW - w - 3, y0 = 3;
     const rows = secs.reduce((n, s) => n + s[2].length + 1, 0);
     c.globalAlpha = 0.72; panel(c, x, y0, w, rows * 7 + 8, '#0e1017', '#05060a'); c.globalAlpha = 1;
@@ -8548,7 +8741,7 @@ export class Broadcast {
     // ---- foreground + HUD
     this.arena.drawForeground(c, drawCam);
     c = this.present();
-    if (!intro) this.hud.scoreBug(c);
+    if (!intro) { this.hud.scoreBug(c); this.hud.lateTag(c); }
     this.hud.banner(c);
     this.hud.popup(c);
     const st = L.phase === 'anim' && L.queue[0]?.started ? L.queue[0] : null;
@@ -9048,7 +9241,7 @@ const PRED_TAU = 1 / 30;
 const PRED_SNAP = 8;       // feet: further off than this, jump instead of sliding
 const BODY = 2.4;          // the engine's body size (players can't overlap)
 
-const FIELDS = ['sprint', 'shoot', 'pass', 'swap', 'steal', 'timeout', 'pick', 'move', 'spin'];
+const FIELDS = ['sprint', 'shoot', 'pass', 'swap', 'steal', 'timeout', 'pick', 'move', 'spin', 'foul'];   // foul (bit 13): G held
 export function packIntent(i) {
   let b = (Math.sign(i.mx) + 1) | ((Math.sign(i.my) + 1) << 2);
   FIELDS.forEach((f, k) => { if (i[f]) b |= 1 << (4 + k); });
@@ -9073,6 +9266,7 @@ export function applyCmd(live, c) {
   if (c.k === 'sub') live.requestSub(c.o, c.i || null, c.s);
   else if (c.k === 'to') U.wantTimeout = true;
   else if (c.k === 'auto' && !live.street) live.game.autoSubs[U.side] = !!c.on;
+  else if (c.k === 'lf') live.lateFoul[U.side] = c.v === 'manual' ? 'manual' : 'auto';
 }
 
 export class Session {
@@ -14405,9 +14599,10 @@ window.addEventListener('error', (e) => { $('err').textContent = `Error: ${e.mes
 window.addEventListener('unhandledrejection', (e) => { $('err').textContent = `Error: ${e.reason?.message ?? e.reason}`; });
 
 // ---------- settings (saved in localStorage) ----------
-const DEFAULTS = { view: 'broadcast', scale: 'auto', gameZoom: 1.15, crowd: true, audio: true, volume: 0.6, hints: true, fps: false };
+const DEFAULTS = { view: 'broadcast', scale: 'auto', gameZoom: 1.15, crowd: true, audio: true, volume: 0.6, hints: true, fps: false, lateFoul: 'auto' };
 const settings = { ...DEFAULTS };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('mini2k.settings') ?? '{}')); } catch { /* private mode */ }
+if (params.get('lf')) settings.lateFoul = params.get('lf') === 'manual' ? 'manual' : 'auto';
 if (params.get('view')) settings.view = params.get('view') === 'classic' ? 'classic' : 'broadcast';
 const saveSettings = () => { try { localStorage.setItem('mini2k.settings', JSON.stringify(settings)); } catch { /* ignore */ } };
 
@@ -14492,11 +14687,14 @@ $('selOpp').addEventListener('change', () => {
 
 function start({ home, away, user, quarter = 12, difficulty = 'pro', seed, street = false, lineups = null, mitt = false }) {
   begin(new LiveGame(data, {
-    home, away, user, difficulty, lineups,
+    home, away, user, difficulty, lineups, lateFoul: lateFoulOpt(),
     seed: seed ?? (Math.floor(Math.random() * 1e9) + 1), // the seed makes the whole game reproducible
     rules: street ? { ...STREET_RULES, difficulty, ...(mitt ? { makeItTakeIt: true } : {}) } : { quarterMinutes: quarter, difficulty },
   }));
 }
+
+/** Coach setting "Late game fouling" (Auto / Manual) for the person's team; CPU teams always foul. */
+function lateFoulOpt() { const v = settings.lateFoul === 'manual' ? 'manual' : 'auto'; return { home: v, away: v }; }
 
 function begin(L) {
   live = L;
@@ -14608,6 +14806,7 @@ function renderCoach() {
   $('btnTimeout').textContent = `Call timeout (${left} left)`;
   $('timeoutNote').textContent = live.wantTimeout ? 'Timeout will be called as soon as your team has the ball.' : left <= 0 ? 'No timeouts left.' : '';
   $('autoSubs').checked = !!live.game.autoSubs[side];
+  $('lateFoul').value = live.lateFoul[side] ?? 'auto';
   const box = deriveBoxScore(live.game.events);   // stats come from the event log only
   const statOf = (sd, id) => box[sd].players[id] ?? { pts: 0, reb: 0, ast: 0, blk: 0, stl: 0, sec: 0 };
   const line = (id) => {
@@ -14655,6 +14854,13 @@ $('autoSubs').addEventListener('change', () => {
   if (!live?.user) return;
   if (net) net.command({ k: 'auto', on: $('autoSubs').checked });
   else live.game.autoSubs[live.user] = $('autoSubs').checked;
+});
+$('lateFoul').addEventListener('change', () => {
+  const v = $('lateFoul').value === 'manual' ? 'manual' : 'auto';
+  settings.lateFoul = v; saveSettings();          // remembered for the next game too
+  if (!live?.user) return;
+  if (net) net.command({ k: 'lf', v });
+  else live.lateFoul[live.user] = v;
 });
 $('btnTimeout').addEventListener('click', () => {
   if (!live?.user) return;
@@ -14807,7 +15013,7 @@ $('btnModeFranchise').addEventListener('click', () => {
     baseData: data, playersJson: playersJson.players, teamsJson: teamsJson.teams, appearance,
     franchiseJson: async () => window.__MINI2K_DATA?.franchise ?? fetch('../data/franchise.json').then((r) => r.json()),
     playLive: (o) => {
-      const L = new LiveGame(o.data, { home: o.home, away: o.away, user: o.user, difficulty: o.difficulty, seed: Math.floor(Math.random() * 1e9) + 1, rules: { quarterMinutes: o.quarter, difficulty: o.difficulty } });
+      const L = new LiveGame(o.data, { home: o.home, away: o.away, user: o.user, difficulty: o.difficulty, lateFoul: lateFoulOpt(), seed: Math.floor(Math.random() * 1e9) + 1, rules: { quarterMinutes: o.quarter, difficulty: o.difficulty } });
       L.franchise = { onEnd: o.onEnd, onQuit: o.onQuit };
       begin(L);
     },
