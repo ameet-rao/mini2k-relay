@@ -296,12 +296,12 @@
 
 <div class="overlay online" id="online" hidden>
   <div class="card">
-    <div class="head"><h1>Play online <span class="tag">2 players</span></h1></div>
+    <div class="head"><h1>Play online <span class="tag" id="onTag">2 players</span></h1></div>
     <p class="sub">One of you creates a room, the other joins with its code. Each of you controls only your own team. The one who creates the room is the home team.</p>
     <div class="picks">
       <label for="onTeam">Your team<select id="onTeam"></select></label>
       <label for="onVia">Connect through<select id="onVia"><option value="server" hidden>Internet: room code (Mini2K server)</option><option value="ntfy" selected>Internet: room code (ntfy.sh)</option><option value="manual">Manual codes: copy and paste</option><option value="local">This computer: two tabs (test)</option></select></label>
-      <label for="onQ">Quarter length (room creator picks)<select id="onQ"><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="6">6 minutes</option><option value="8">8 minutes</option><option value="12" selected>12 minutes</option></select></label>
+      <label for="onQ" id="onQLabel">Quarter length (room creator picks)<select id="onQ"><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="6">6 minutes</option><option value="8">8 minutes</option><option value="12" selected>12 minutes</option></select></label>
       <label for="onDiff">Meter difficulty (room creator picks)<select id="onDiff"><option value="easy">Super Easy</option><option value="rookie">Rookie</option><option value="pro" selected>Pro</option><option value="allstar">All-Star</option></select></label>
     </div>
     <div class="row2" id="onChoose">
@@ -408,7 +408,7 @@
         <select id="colDiff"><option value="easy">Super Easy</option><option value="rookie">Rookie</option><option value="pro" selected>Pro</option><option value="allstar">All-Star</option></select></label>
     </div>
     <p class="note">College rules: two halves, 30-second shot clock (20 after an offensive rebound), 10 seconds to cross half court, foul out on the 5th, 1-and-1 from a team's 7th foul in a half and two shots from the 10th, 4 timeouts. Controls are the same as Play Mode.</p>
-    <div class="actions"><button id="btnColStart">Tip Off Now</button><button class="ghost" id="btnColDemo">Watch CPU vs CPU</button><button class="ghost btnFull">Fullscreen</button><button class="ghost" id="btnColBack">Main screen</button></div>
+    <div class="actions"><button id="btnColStart">Tip Off Now</button><button class="ghost" id="btnColOnline">Play a friend online</button><button class="ghost" id="btnColDemo">Watch CPU vs CPU</button><button class="ghost btnFull">Fullscreen</button><button class="ghost" id="btnColBack">Main screen</button></div>
   </div>
 </div>
 
@@ -9310,7 +9310,7 @@ export function stateHash(live) {
 // its own key's buttons, and a frame carries one [bits, lag, hold] per key in `keys` order.
 
 import { LiveGame, NO_INPUT, sideOfKey, RES, meterZone, TAP_FAKE, MODES } from '@@engine/live.js@@';
-import { STREET_RULES } from '@@engine/rules.js@@';
+import { STREET_RULES, COLLEGE_RULES, collegeHalfMinutes } from '@@engine/rules.js@@';
 import { encode, decode, stateHash } from '@@net/snapshot.js@@';
 
 export const STEP = 1 / 60;
@@ -9852,7 +9852,9 @@ export class Session {
 export function makeOnlineGame(data, cfg, key) {
   const live = new LiveGame(data, {
     home: cfg.home, away: cfg.away, user: 'both', difficulty: cfg.difficulty, seed: cfg.seed,
-    rules: MODES[cfg.mode]?.street ? { ...STREET_RULES, difficulty: cfg.difficulty, ...(cfg.mitt ? { makeItTakeIt: true } : {}) } : { quarterMinutes: cfg.quarter, difficulty: cfg.difficulty },
+    rules: MODES[cfg.mode]?.street ? { ...STREET_RULES, difficulty: cfg.difficulty, ...(cfg.mitt ? { makeItTakeIt: true } : {}) }
+      : cfg.college ? { ...COLLEGE_RULES, quarterMinutes: collegeHalfMinutes(cfg.quarter), difficulty: cfg.difficulty }   // College online: `data` is the college index
+      : { quarterMinutes: cfg.quarter, difficulty: cfg.difficulty },
     seats: cfg.mode === '2v2' || cfg.mode === '3v3' || cfg.mode === 'street' ? cfg.keys : undefined,
     seatRoles: cfg.roles,
     lineups: MODES[cfg.mode]?.street ? cfg.lineups : undefined,     // StreetBall: the picked squads
@@ -15035,7 +15037,7 @@ $('btnQuit').addEventListener('click', () => {
 $('btnAgain').addEventListener('click', () => {
   const wasStreet = !!live?.street, wasCollege = !!live?.game.rules.college;
   live = null; $('final').hidden = true;
-  if (wasCollege) $('collegeMenu').hidden = false;
+  if (wasCollege && !net) $('collegeMenu').hidden = false;
   else if (net?.multi) show2v2Lobby();
   else if (wasStreet && !net) showStreetSetup();
   else if (net) { showOnline(); onlineConnected(); } else $('menu').hidden = false;
@@ -15233,17 +15235,30 @@ function relayCheck(ice, sdp) {
   onStatus('The relay (TURN) server did not answer. Check its address, username and password in Network settings. Trying without it...', true);
   return false;
 }
-for (const id of teamIds) {
-  const o = document.createElement('option');
-  o.value = id; o.textContent = `${data.teams[id].name} (${Math.round(data.teams[id].team_overall)})`;
-  $('onTeam').appendChild(o);
+// The two-player panel serves Play Mode and College (onCollege): same lobby, the team list and rules change.
+let onCollege = false;
+const onData = () => (onCollege ? collegeData : data);
+function fillOnTeams() {
+  const d = onData(), sel = $('onTeam');
+  const ids = onCollege ? Object.keys(d.teams).sort((a, b) => d.teams[a].name.localeCompare(d.teams[b].name)) : teamIds;
+  sel.textContent = '';
+  for (const id of ids) {
+    const o = document.createElement('option');
+    o.value = id; o.textContent = `${d.teams[id].name} (${Math.round(d.teams[id].team_overall)})`;
+    sel.appendChild(o);
+  }
+  $('onQLabel').firstChild.textContent = onCollege ? 'Half length (room creator picks)' : 'Quarter length (room creator picks)';
+  for (const o of $('onQ').options) o.textContent = onCollege ? `${collegeHalfMinutes(Number(o.value))} minutes` : `${o.value} minutes`;
+  $('onTag').textContent = onCollege ? 'College · 2 players' : '2 players';
 }
+fillOnTeams();
 const onStatus = (t, bad = false) => { $('onStatus').textContent = t; $('onStatus').classList.toggle('bad', bad); };
-const teamName = (id) => data.teams[id]?.name ?? id;
+const teamName = (id) => onData().teams[id]?.name ?? data.teams[id]?.name ?? id;
 const rid = () => Math.random().toString(36).slice(2, 10);
 
 function showOnline() {
-  $('menu').hidden = true; $('online').hidden = false;
+  $('menu').hidden = true; $('collegeMenu').hidden = true; $('online').hidden = false;
+  if (onCollege) { $('onQ').value = $('colQ').value; $('onDiff').value = $('colDiff').value; return; }
   $('onTeam').value = $('onTeam').value || $('selUser').value;
   $('onQ').value = $('selQ').value; $('onDiff').value = $('selDiff').value;
 }
@@ -15252,8 +15267,15 @@ function resetLobbyUi() {
   $('btnOnStart').hidden = true; $('onMatch').textContent = ''; onStatus('');
   for (const id of ['onVia', 'onCode', 'btnHost', 'btnJoin']) $(id).disabled = false;
 }
-$('btnOnline').addEventListener('click', () => { $('onTeam').value = $('selUser').value; resetLobbyUi(); showOnline(); if (srv.base && !srv.ok && srv.done) checkServer(); });
-$('btnOnLeave').addEventListener('click', () => { leaveOnline(); $('online').hidden = true; $('menu').hidden = false; });
+$('btnOnline').addEventListener('click', () => {
+  if (onCollege) { onCollege = false; fillOnTeams(); }
+  $('onTeam').value = $('selUser').value; resetLobbyUi(); showOnline(); if (srv.base && !srv.ok && srv.done) checkServer();
+});
+$('btnColOnline').addEventListener('click', () => {
+  if (!onCollege) { onCollege = true; fillOnTeams(); }
+  $('onTeam').value = $('colUser').value; resetLobbyUi(); showOnline(); if (srv.base && !srv.ok && srv.done) checkServer();
+});
+$('btnOnLeave').addEventListener('click', () => { leaveOnline(); $('online').hidden = true; $(onCollege ? 'collegeMenu' : 'menu').hidden = false; });
 
 function leaveOnline() {
   if (net) { try { net.close(); } catch { /* gone */ } }
@@ -15458,7 +15480,7 @@ function onLinked(link, role) {
   const old = net;
   if (old) clearInterval(old.pingT);
   net = new Session(link, role, data, {
-    onStart: (cfg) => { $('netMsg').hidden = true; begin(makeOnlineGame(data, cfg, 'away')); net.setLive(live); },
+    onStart: (cfg) => { $('netMsg').hidden = true; net.data = cfg.college ? collegeData : data; begin(makeOnlineGame(net.data, cfg, 'away')); net.setLive(live); },
     onLobby: (m) => { lobby && (lobby.their = m); onlineConnected(); },
     onPause: (on, by) => netMessage(on ? `Paused by ${by === net.side ? 'you' : 'your friend'}.` : '', on ? 'Resume game' : null, () => net.requestPause(false)),
     onClose: (why) => onNetClosed(why),
@@ -15475,7 +15497,7 @@ function onLinked(link, role) {
 
 function sendLobby() {
   if (!net) return;
-  net.link.send({ t: 'lobby', team: $('onTeam').value, q: Number($('onQ').value), diff: $('onDiff').value });
+  net.link.send({ t: 'lobby', team: $('onTeam').value, q: Number($('onQ').value), diff: $('onDiff').value, college: onCollege });
 }
 for (const id of ['onTeam', 'onQ', 'onDiff']) $(id).addEventListener('change', () => { sendLobby(); onlineConnected(); });
 
@@ -15486,6 +15508,11 @@ function onlineConnected() {
   onStatus(`Connected${route ? ` ${route}` : ''}${net.rtt ? ` (${Math.round(net.rtt)} ms)` : ''}.`);
   if (net.route === '?') net.link.route().then((r) => { if (net && r !== '?') { net.route = r; if (!$('online').hidden) onlineConnected(); } });
   const mine = $('onTeam').value, theirs = lobby?.their?.team;
+  if (lobby?.their && !!lobby.their.college !== onCollege) {      // one of you is in College, the other in Play Mode
+    $('btnOnStart').hidden = net.role !== 'host'; $('btnOnStart').disabled = true;
+    $('onMatch').textContent = onCollege ? 'Your friend joined from Play Mode. Both of you need to open Play online from the College menu.' : 'Your friend joined from College. Both of you need to open Play a friend online from Play Mode.';
+    return;
+  }
   if (net.role === 'host') {
     $('btnOnStart').hidden = false;
     const ok = theirs && theirs !== mine;
@@ -15494,16 +15521,18 @@ function onlineConnected() {
   } else {
     $('btnOnStart').hidden = true;
     const h = lobby?.their;
-    $('onMatch').textContent = h ? `${teamName(mine)} (you) at ${teamName(h.team)} (friend), ${h.q} min quarters${h.team === mine ? ': pick different teams' : ''}. The room creator tips off.` : '';
+    $('onMatch').textContent = h ? `${teamName(mine)} (you) at ${teamName(h.team)} (friend), ${onCollege ? `${collegeHalfMinutes(h.q)} min halves` : `${h.q} min quarters`}${h.team === mine ? ': pick different teams' : ''}. The room creator tips off.` : '';
   }
 }
 
 $('btnOnStart').addEventListener('click', () => {
   if (!net || net.role !== 'host' || !lobby?.their) return;
-  const cfg = { home: $('onTeam').value, away: lobby.their.team, seed: Math.floor(Math.random() * 1e9) + 1, quarter: Number($('onQ').value), difficulty: $('onDiff').value };
+  if (!!lobby.their.college !== onCollege) return;
+  const cfg = { home: $('onTeam').value, away: lobby.their.team, seed: Math.floor(Math.random() * 1e9) + 1, quarter: Number($('onQ').value), difficulty: $('onDiff').value, ...(onCollege ? { college: true } : {}) };
   if (cfg.home === cfg.away) return;
   netMessage('');
-  begin(makeOnlineGame(data, cfg, 'home'));
+  net.data = onCollege ? collegeData : data;
+  begin(makeOnlineGame(net.data, cfg, 'home'));
   net.hostStart(live, cfg);
 });
 
