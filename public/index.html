@@ -273,8 +273,8 @@
       <div class="actions left" id="timeoutRow"><button id="btnTimeout">Call timeout</button><span class="note" id="timeoutNote"></span></div>
       <table id="subTable"></table>
       <label class="auto"><input type="checkbox" id="autoSubs"> Auto substitutions (the CPU coach manages your bench)</label>
-      <label class="auto"><span style="white-space:nowrap">Late game fouling</span> <select id="lateFoul" style="width:220px;flex:0 0 auto"><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
-      <p class="note">Last 24 seconds of the 4th or overtime, down 1 to 3, other team has the ball. Auto: your team-mates sprint at the ball handler and wrap him up to stop the clock. Manual: nobody fouls unless you hold <kbd>G</kbd> (your player locks on to the ball handler). Hold <kbd>G</kbd> any time on defense for an intentional foul.</p>
+      <label class="auto"><span style="white-space:nowrap">Late game fouling</span> <select id="lateFoul" style="width:220px;flex:0 0 auto"><option value="manual">Manual (off)</option><option value="auto">Auto</option></select></label>
+      <p class="note">Off by default. Last 24 seconds of the 4th or overtime, down 1 to 3, other team has the ball. Auto: your team-mates sprint at the ball handler and wrap him up to stop the clock. Manual: nobody fouls unless you hold <kbd>G</kbd> (your player locks on to the ball handler). Hold <kbd>G</kbd> any time on defense for an intentional foul.</p>
       <p class="note" id="subNote">Pick a bench player next to anyone on the floor. The change happens at the next dead ball.</p>
       <h2>Player stats</h2>
       <table id="statTable"></table>
@@ -288,6 +288,7 @@
       <label>Crowd <input type="checkbox" class="setCrowd"></label>
       <label>Controls <input type="checkbox" class="setHints"></label>
       <label>FPS <input type="checkbox" class="setFps"></label>
+      <label title="Late in close games your CPU team-mates foul to stop the clock. Off: hold G to foul yourself.">Auto foul <input type="checkbox" class="setAutoFoul"></label>
     </div>
     <div class="actions"><button id="btnResume">Resume</button><button class="ghost btnFull">Fullscreen</button><button class="ghost" id="btnQuit">Quit to menu</button></div>
   </div>
@@ -9855,6 +9856,7 @@ export function makeOnlineGame(data, cfg, key) {
     seats: cfg.mode === '2v2' || cfg.mode === '3v3' || cfg.mode === 'street' ? cfg.keys : undefined,
     seatRoles: cfg.roles,
     lineups: MODES[cfg.mode]?.street ? cfg.lineups : undefined,     // StreetBall: the picked squads
+    lateFoul: { home: 'manual', away: 'manual' },   // auto foul starts off; the in-game setting turns it on (command 'lf')
   });
   live.user = key ? sideOfKey(key) : 'home';
   live.me = key;
@@ -14683,10 +14685,11 @@ window.addEventListener('error', (e) => { $('err').textContent = `Error: ${e.mes
 window.addEventListener('unhandledrejection', (e) => { $('err').textContent = `Error: ${e.reason?.message ?? e.reason}`; });
 
 // ---------- settings (saved in localStorage) ----------
-const DEFAULTS = { view: 'broadcast', scale: 'auto', gameZoom: 1.15, crowd: true, audio: true, volume: 0.6, hints: true, fps: false, lateFoul: 'auto' };
+const DEFAULTS = { view: 'broadcast', scale: 'auto', gameZoom: 1.15, crowd: true, audio: true, volume: 0.6, hints: true, fps: false, autoFoul: false };
 const settings = { ...DEFAULTS };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('mini2k.settings') ?? '{}')); } catch { /* private mode */ }
-if (params.get('lf')) settings.lateFoul = params.get('lf') === 'manual' ? 'manual' : 'auto';
+delete settings.lateFoul;   // v36: the old Auto/Manual pick is dropped so everyone starts with auto-foul off
+if (params.get('lf')) settings.autoFoul = params.get('lf') === 'auto';
 if (params.get('view')) settings.view = params.get('view') === 'classic' ? 'classic' : 'broadcast';
 const saveSettings = () => { try { localStorage.setItem('mini2k.settings', JSON.stringify(settings)); } catch { /* ignore */ } };
 
@@ -14790,7 +14793,7 @@ function start({ home, away, user, quarter = 12, difficulty = 'pro', seed, stree
 }
 
 /** Coach setting "Late game fouling" (Auto / Manual) for the person's team; CPU teams always foul. */
-function lateFoulOpt() { const v = settings.lateFoul === 'manual' ? 'manual' : 'auto'; return { home: v, away: v }; }
+function lateFoulOpt() { const v = settings.autoFoul ? 'auto' : 'manual'; return { home: v, away: v }; }
 
 function begin(L) {
   live = L;
@@ -14902,7 +14905,8 @@ function renderCoach() {
   $('btnTimeout').textContent = `Call timeout (${left} left)`;
   $('timeoutNote').textContent = live.wantTimeout ? 'Timeout will be called as soon as your team has the ball.' : left <= 0 ? 'No timeouts left.' : '';
   $('autoSubs').checked = !!live.game.autoSubs[side];
-  $('lateFoul').value = live.lateFoul[side] ?? 'auto';
+  $('lateFoul').value = live.lateFoul[side] ?? 'manual';
+  for (const o of document.querySelectorAll('.setAutoFoul')) o.checked = live.lateFoul[side] === 'auto';
   const box = deriveBoxScore(live.game.events);   // stats come from the event log only
   const statOf = (sd, id) => box[sd].players[id] ?? { pts: 0, reb: 0, ast: 0, blk: 0, stl: 0, sec: 0 };
   const line = (id) => {
@@ -14951,13 +14955,21 @@ $('autoSubs').addEventListener('change', () => {
   if (net) net.command({ k: 'auto', on: $('autoSubs').checked });
   else live.game.autoSubs[live.user] = $('autoSubs').checked;
 });
-$('lateFoul').addEventListener('change', () => {
-  const v = $('lateFoul').value === 'manual' ? 'manual' : 'auto';
-  settings.lateFoul = v; saveSettings();          // remembered for the next game too
+// Auto foul: the in-game settings checkbox (.setAutoFoul) and the coach select are the same setting.
+function setAutoFoul(on) {
+  settings.autoFoul = !!on; saveSettings();       // remembered for the next game too
+  const v = on ? 'auto' : 'manual';
+  $('lateFoul').value = v;
+  for (const o of document.querySelectorAll('.setAutoFoul')) o.checked = !!on;
   if (!live?.user) return;
   if (net) net.command({ k: 'lf', v });
   else live.lateFoul[live.user] = v;
-});
+}
+$('lateFoul').addEventListener('change', () => setAutoFoul($('lateFoul').value === 'auto'));
+for (const el of document.querySelectorAll('.setAutoFoul')) {
+  el.checked = !!settings.autoFoul;
+  el.addEventListener('change', () => setAutoFoul(el.checked));
+}
 $('btnTimeout').addEventListener('click', () => {
   if (!live?.user) return;
   if (net) { net.command({ k: 'to' }); $('timeoutNote').textContent = 'Sent.'; return; }
